@@ -8,9 +8,9 @@ IFS=',' read -ra GPULIST <<< "$gpu_list"
 CHUNKS=${#GPULIST[@]}
 
 for IDX in $(seq 0 $((CHUNKS-1))); do
-    CUDA_VISIBLE_DEVICES=${GPULIST[$IDX]} python -m simpar.eval.model_t2i \
+    CUDA_VISIBLE_DEVICES=${GPULIST[$IDX]} python -m simpar.eval.model_t2i_sjd \
     --model-path ./checkpoints/${CKPT_PATH} \
-    --save_dir "./visualize/${SAVE_FOLDER}" \
+    --save_dir "./visualize/${SAVE_FOLDER}_sjd_1gpu" \
     --ann_path "./eval/ELLA/dpg_bench/prompts" \
     --vq-model "cosmos" \
     --vq-model-ckpt "./checkpoints/Cosmos-1.0-Tokenizer-DV8x16x16" \
@@ -26,3 +26,5 @@ for IDX in $(seq 0 $((CHUNKS-1))); do
     --cfg-scale $CFG_SCALE &
 done
 wait
+
+#CUDA_VISIBLE_DEVICES=0,1,2,3 bash scripts/eval/bench_dpg.sh --reuse_sjd 

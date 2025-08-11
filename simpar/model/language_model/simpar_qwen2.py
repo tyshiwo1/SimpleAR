@@ -14,12 +14,12 @@
 
 import math
 from typing import Optional, Union
-
+from torch.amp import autocast
 import torch
 import torch.nn.functional as F
-
+from tqdm import tqdm
 from transformers.generation.utils import GenerateOutput
-from transformers import LogitsWarper, LogitsProcessorList, TemperatureLogitsWarper
+from transformers.generation.logits_process import LogitsWarper
 from .modeling_qwen2 import Qwen2ForCausalLM
 
 
@@ -56,129 +56,211 @@ class SimpARForCausalLM(Qwen2ForCausalLM):
         self,
         inputs,
         tokenizer,
+        if_reuse_sjd=False,
         **kwargs,
-    ) -> Union[GenerateOutput, torch.LongTensor]:
-        
+    ) -> Union[torch.LongTensor, int]:
+
         max_steps = kwargs["max_new_tokens"]
-        height, width = int(math.sqrt(max_steps)), int(math.sqrt(max_steps))
         negative_prompt_ids = kwargs.pop("negative_prompt_ids", None)
         cfg_scale = kwargs.pop("cfg_scale", 1.0)
         temperature = kwargs.pop("temperature", 1.0)
         minumum_acc_tokens = kwargs.pop("minumum_acc_tokens", 1)
 
+        # self = torch.compile(
+        #     self,
+        #     mode="max-autotune", #fullgraph=True,
+        #     backend="inductor",
+        # )
+
         device = inputs.device
         input_length = inputs.size(1)
-        
+        batch_size = inputs.size(0)
+
         accepted_tokens = inputs.clone()
-        generated_tokens = torch.tensor([], dtype=torch.long, device=device)
+        generated_tokens = torch.empty((batch_size, 0), dtype=torch.long, device=device)
         draft_tokens = None
         prev_draft_probs = None
-        
-        for it in range(max_steps):
-            # 1. Initialize Draft Tokens -------------------------------------------
+
+        for it in tqdm(range(max_steps)):
             if draft_tokens is None:
                 draft_tokens = torch.full(
-                    (1, max_steps),
+                    (batch_size, max_steps),
                     tokenizer.pad_token_id,
                     device=device
                 )
-            
-            # 2. Forward Pass + CFG -----------------------------------------------
-            cond_sequence = torch.cat([accepted_tokens, draft_tokens], dim=1)
-            logits = self(cond_sequence).logits
-            cond_draft_logits = logits[:, accepted_tokens.size(1)-1: -1, :]
+            self.to(device)
 
-            if cfg_scale > 1.0 and negative_prompt_ids is not None:
-                neg_sequence = torch.cat([negative_prompt_ids, draft_tokens], dim=1)
-                uncond_logits = self(neg_sequence).logits
-                uncond_draft_logits = uncond_logits[:, negative_prompt_ids.size(1)-1: -1, :]
-                draft_logits = uncond_draft_logits + cfg_scale * (cond_draft_logits - uncond_draft_logits)
-            else:
-                draft_logits = cond_draft_logits
+            # ======= Mixed precision block (bf16) ==========
+            with autocast('cuda', dtype=torch.bfloat16):
+                cond_sequence = torch.cat([accepted_tokens, draft_tokens], dim=1)
+                logits = self(cond_sequence).logits
+                cond_draft_logits = logits[:, accepted_tokens.size(1) - 1: -1, :]
 
-            # 3. Temperature Scaling ----------------------------------------------
-            draft_logits /= temperature
-            draft_probs = F.softmax(draft_logits, dim=-1)
+                if cfg_scale > 1.0 and negative_prompt_ids is not None:
+                    neg_sequence = torch.cat([negative_prompt_ids, draft_tokens], dim=1)
+                    uncond_logits = self(neg_sequence).logits
+                    uncond_draft_logits = uncond_logits[:, negative_prompt_ids.size(1) - 1: -1, :]
+                    draft_logits = uncond_draft_logits + cfg_scale * (cond_draft_logits - uncond_draft_logits)
+                else:
+                    draft_logits = cond_draft_logits
 
-            # 4. First Iteration Handling -----------------------------------------
+                draft_logits /= temperature
+                draft_probs = F.softmax(draft_logits, dim=-1)
+            # ======= End of autocast block ==========
+
             if prev_draft_probs is None:
-                # Greedy sample first token
                 draft_tokens = torch.argmax(draft_probs, dim=-1)
                 first_token = draft_tokens[:, :1]
 
                 accepted_tokens = torch.cat([accepted_tokens, first_token], dim=1)
                 generated_tokens = torch.cat([generated_tokens, first_token], dim=1)
 
-                # Update negative prompt if provided
                 if negative_prompt_ids is not None:
                     negative_prompt_ids = torch.cat([negative_prompt_ids, first_token], dim=1)
-                
+
                 prev_draft_probs = draft_probs[:, 1:].detach()
                 draft_tokens = draft_tokens[:, 1:]
-                continue  # Skip first iteration verification
+                continue
 
-            # 5. Speculative Verification -----------------------------------------
-            # Get probabilities for current/previous draft tokens
             current_probs = draft_probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1)
             prev_probs = prev_draft_probs.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1)
-            
-            # Compute acceptance probability (Eq. 1)
             alpha = (current_probs / (prev_probs + 1e-8)).clamp(max=1.0)
             accept_mask = torch.rand_like(alpha) < alpha
-
-            # at least accept several tokens to make sure acceleration
             accept_mask[:, 0: minumum_acc_tokens] = True
 
-            # 6. Find First Rejection ---------------------------------------------
-            rejected = (~accept_mask).nonzero(as_tuple=True)
-            first_reject_pos = rejected[1][0].item() if len(rejected[0]) > 0 else draft_tokens.size(1)
+            # 找第一个拒绝的 token 的位置（逐 batch）
+            first_reject_pos = []
+            for b in range(batch_size):
+                rejected = (~accept_mask[b]).nonzero(as_tuple=True)
+                pos = rejected[0][0].item() if len(rejected[0]) > 0 else draft_tokens.size(1)
+                first_reject_pos.append(pos)
+            max_reject = max(first_reject_pos)
 
-            # 7. Update Accepted Tokens -------------------------------------------
-            new_accepts = draft_tokens[:, :first_reject_pos]
+            new_accepts = torch.stack([
+                draft_tokens[b, :first_reject_pos[b]] for b in range(batch_size)
+            ])
             accepted_tokens = torch.cat([accepted_tokens, new_accepts], dim=1)
-            # Update generated tokens
             generated_tokens = torch.cat([generated_tokens, new_accepts], dim=1)
 
-            # Update negative prompt if provided
             if negative_prompt_ids is not None:
                 negative_prompt_ids = torch.cat([negative_prompt_ids, new_accepts], dim=1)
 
-            # 8. Early Termination Check ------------------------------------------
             if accepted_tokens.size(1) - input_length >= max_steps:
                 print("Early termination at iter", it)
                 break
 
-            # 9. Resample Rejected Tokens (Eq. 2) ---------------------------------
-            assert first_reject_pos < draft_tokens.size(1)
-            # Compute calibrated probabilities for first rejected token
-            residual_probs = (draft_probs - prev_draft_probs).clamp(min=0)
-            residual_sum = residual_probs.sum(dim=-1, keepdim=True)  # Sum over token dimesion
-            calibrated_probs = residual_probs / (residual_sum + 1e-8)
+            # 重新采样：对 rejected 的 token 重采
+            # 由于不同 batch 第一次拒绝的位置不同，我们仅支持 batch_size==1 的简洁写法重采
+            if batch_size != 1:
+                raise NotImplementedError("Resample path not implemented for batch_size > 1")
             
-            calibrated_probs_slice = calibrated_probs[0, first_reject_pos]
-            sampled_token = torch.multinomial(calibrated_probs_slice, num_samples=1).unsqueeze(0)
-            first_reject_token = sampled_token
+            #self.to('cpu')
+            #with autocast('cpu', dtype=torch.bfloat16):
+            #draft_probs=draft_probs.to('cpu')
+            #prev_draft_probs=prev_draft_probs.to('cpu')
+
+            #print(f"draft_probs: {draft_probs.shape} prev_draft_probs: {prev_draft_probs.shape}")
+            
+
+            # residual_probs = (draft_probs - prev_draft_probs).clamp(min=0)
+            # residual_sum = residual_probs.sum(dim=-1, keepdim=True)
+            # calibrated_probs = residual_probs / (residual_sum + 1e-8)
+            idx = first_reject_pos[0]
+            #print("idx:",idx)
+            residual_probs_slice = (draft_probs[0, idx] - prev_draft_probs[0, idx]).clamp(min=0)
+            calibrated_probs = residual_probs_slice / (residual_probs_slice.sum() + 1e-8)
+            def reuse_sjd(
+                draft_probs,
+                prev_draft_probs,
+                draft_tokens,
+                alpha,
+                idx,
+                alpha_threshold=0.5
+            ):
+                """
+                SJD 后缀复用优化（Reuse-SJD）
+
+                参数:
+                    draft_probs: 当前轮预测的概率分布 (batch, draft_len, vocab_size)
+                    prev_draft_probs: 上一轮保存的概率分布 (batch, prev_len, vocab_size)
+                    draft_tokens: 当前轮的草稿 token (batch, draft_len)
+                    alpha: 当前轮接受率 (batch, draft_len)
+                    idx: 第一个拒绝 token 的位置 (int)
+                    alpha_threshold: 复用阈值，alpha 大于此值的 token 将复用
+
+                返回:
+                    draft_tokens: 更新后的草稿 token (batch, new_len)
+                    prev_draft_probs: 更新后的概率分布 (batch, new_len, vocab_size)
+                """
+
+                # ===== 1. Residual calibrated 概率（第一个拒绝 token 用）
+                residual_probs_slice = (draft_probs[0, idx] - prev_draft_probs[0, idx]).clamp(min=0)
+                calibrated_probs = residual_probs_slice / (residual_probs_slice.sum() + 1e-8)
+
+                # ===== 2. 初始化 next_draft_tokens = 当前轮 draft_tokens
+                next_draft_tokens = draft_tokens.clone()
+
+                next_draft_tokens[:, idx] = torch.multinomial(calibrated_probs, num_samples=1)
+                del calibrated_probs
+
+                # ===== 3. 从第一个拒绝位置 + 1 开始判断是否复用
+                reuse_mask = (alpha[:, idx+1:] > alpha_threshold)
+
+                # ===== 4. 对于需要替换的 token，进行 multinomial 采样
+                if (~reuse_mask).any():
+                    new_tokens = torch.multinomial(
+                        draft_probs[:, idx+1:][~reuse_mask],
+                        num_samples=1
+                    )
+                    # 用 masked_scatter 原地替换
+                    next_draft_tokens[:, idx+1:] = next_draft_tokens[:, idx+1:].masked_scatter(
+                        ~reuse_mask,
+                        new_tokens.squeeze(-1)
+                    )
+
+                # ===== 6. 更新 draft_tokens & prev_draft_probs（保证对齐）
+                draft_tokens = next_draft_tokens[:, idx:]
+                prev_draft_probs = draft_probs[:, idx:, :].detach()
+
+                return draft_tokens, prev_draft_probs
+            if if_reuse_sjd == True:
+                draft_tokens, prev_draft_probs = reuse_sjd(
+                    draft_probs=draft_probs,
+                    prev_draft_probs=prev_draft_probs,
+                    draft_tokens=draft_tokens,
+                    alpha=alpha,
+                    idx=first_reject_pos[0],
+                    alpha_threshold=0.5
+                )
+            else:
+                first_reject_token = torch.multinomial(calibrated_probs, num_samples=1).unsqueeze(0)
+
+                # 其余 token 用普通 multinomial 采样
+                rest_probs = draft_probs[0, idx + 1:]
+                rest_tokens = torch.multinomial(rest_probs, num_samples=1).transpose(0, 1)
+
+                # 新一轮的草稿 token（包含第一个拒绝 token + 后续 token）
+                draft_tokens = torch.cat([first_reject_token, rest_tokens], dim=1)
+
+                # 保存当前轮从第一个拒绝位置开始的概率分布
+                prev_draft_probs = draft_probs[:, idx:, :].detach()
+            #print(draft_tokens.shape,prev_draft_probs.shape)
 
 
-            rest_probs = draft_probs[0, first_reject_pos + 1:]
-            rest_tokens = torch.multinomial(rest_probs, num_samples=1).transpose(0, 1)
+            #draft_tokens=draft_tokens.to(device)
+            #prev_draft_probs=prev_draft_probs.to(device)
 
-            # Rebuild draft tokens and pad to max_steps
-            draft_tokens = torch.cat([first_reject_token, rest_tokens], dim=1)
-            # Update prev_draft_probs to match new_draft length
-            prev_draft_probs = draft_probs[:, first_reject_pos: , :].detach()
-
-        # 10. Final Output --------------------------------------------------------
         output = accepted_tokens[:, :input_length + max_steps]
         if output.size(1) < input_length + max_steps:
             padding = torch.full(
-                (1, input_length + max_steps - output.size(1)),
+                (batch_size, input_length + max_steps - output.size(1)),
                 tokenizer.pad_token_id,
                 device=device
             )
             output = torch.cat([output, padding], dim=1)
+
+        return {'output':output,'steps':it+1}
         
-        return output
 
     @torch.no_grad()
     def generate_visual(

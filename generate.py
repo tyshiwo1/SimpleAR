@@ -19,33 +19,76 @@ from simpar.model.tokenizer.cosmos_tokenizer.video_lib import CausalVideoTokeniz
 from simpar.model.builder import vllm_t2i, load_pretrained_model
 from simpar.utils import disable_torch_init
 
+# ==== 引入我们改好的 SJD2Scheduler ====
+from simpar.model.language_model.sjd2_scheduler import SJD2Scheduler  # 改成你保存 SJD2Scheduler 的路径
+
 @torch.inference_mode()
 def generate(model, vq_model, tokenizer, prompts, save_dir, args):
+    device = vq_model._device
+    vq_model = vq_model.to("cpu")
+    model.eval()
+    model.requires_grad_(False)
     codebook_size = 64000
     downsample_size = 16
     latent_size = args.image_size // downsample_size
-    max_new_tokens=latent_size ** 2
+    max_new_tokens = latent_size ** 2
 
     vq_time, llm_time = 0, 0
     for prompt in tqdm(prompts):
+        # ====== 构造正向和负向 prompt ======
         format_prompt = "<|t2i|>" + "A highly realistic image of " + prompt + "<|soi|>"
-        input_ids = tokenizer(format_prompt, return_tensors="pt").input_ids.to(args.device)
-        uncond_prompt = "<|t2i|>" + "An image of aerial view, overexposed, low quality, deformation, a poor composition, bad hands, bad teeth, bad eyes, bad limbs, distortion" + "<|soi|>"
-        uncond_input_ids = tokenizer(uncond_prompt, return_tensors="pt").input_ids.to(args.device)
+        uncond_prompt = "<|t2i|>" + \
+            "An image of aerial view, overexposed, low quality, deformation, a poor composition, bad hands, bad teeth, bad eyes, bad limbs, distortion" + \
+            "<|soi|>"
 
-        if not args.vllm_serving: # inference with hf
+        if not args.vllm_serving:  # HF 推理
             t1 = time.time()
             if args.sjd_sampling:
-                output_ids = model.generate_visual_sjd(
-                    input_ids,
-                    negative_prompt_ids=uncond_input_ids,
-                    cfg_scale=args.cfg_scale,
-                    temperature=args.temperature,
-                    max_new_tokens=max_new_tokens,
-                    use_cache=True,
-                    tokenizer=tokenizer,
-                )
+                with torch.autocast('cuda', dtype=torch.bfloat16):
+                    # ==== 初始化 SJD2Scheduler ====
+                    vocab_tensors = torch.arange(215672, device=args.device)
+                    scheduler = SJD2Scheduler(
+                        vocab_tensors=vocab_tensors,
+                        jacobi_window_len=1,
+                        num_sampling_steps=20,
+                        is_sjd2=False
+                    )
+
+                    # ==== 用 tokenizer 自动 padding 生成 cond/uncond 输入 ====
+                    tokenized = tokenizer(
+                        [format_prompt, uncond_prompt],
+                        return_tensors="pt",
+                        padding=True
+                    )
+                    all_input_ids = tokenized.input_ids.to(args.device)          # (2, max_len)
+                    attention_mask = tokenized.attention_mask.to(args.device)    # (2, max_len)
+
+                    print("input_ids:", all_input_ids, "attention_mask:", attention_mask)
+
+                    # ==== 转 embedding ====
+                    input_embeds = model.model.embed_tokens(all_input_ids)
+                    #input_embeds=all_input_ids
+
+                    print("input_embeds:", input_embeds.shape)
+
+                    # ==== 调用新的 generate_single_img ====
+                    generated_tokens, nfe = scheduler.generate_single_img(
+                        model=model,
+                        cur_inputs_embeds_img=input_embeds,
+                        cur_attention_mask_img=attention_mask,
+                        bs=1,  # cond/uncond
+                        image_token_num_per_image=max_new_tokens,
+                        cfg_weight=args.cfg_scale,
+                        temperature=args.temperature,
+                        device=args.device
+                    )
+
+                    output_ids = generated_tokens  # 图像 token
+                    print("output_ids:", output_ids.shape)
             else:
+                # ====== 原本的非 SJD 推理 ======
+                input_ids = tokenizer(format_prompt, return_tensors="pt").input_ids.to(args.device)
+                uncond_input_ids = tokenizer(uncond_prompt, return_tensors="pt").input_ids.to(args.device)
                 output_ids = model.generate_visual(
                     input_ids,
                     negative_prompt_ids=uncond_input_ids,
@@ -57,12 +100,16 @@ def generate(model, vq_model, tokenizer, prompts, save_dir, args):
                     max_new_tokens=max_new_tokens,
                     use_cache=True
                 )
-            
+
             sampling_time = time.time() - t1
             llm_time += sampling_time
-            index_sample = output_ids[:, input_ids.shape[1]: input_ids.shape[1] + max_new_tokens].clone()
-        
+            index_sample = output_ids[:, :max_new_tokens].clone()  # 因为 generated_tokens 不包含 input_ids
+            print(index_sample.shape)
+            print(index_sample)
+            print(len(tokenizer))
+
         else:
+            # ====== vLLM 推理分支 ======
             if args.top_k is None:
                 sampling_params = SamplingParams(
                     temperature=args.temperature,
@@ -79,8 +126,10 @@ def generate(model, vq_model, tokenizer, prompts, save_dir, args):
                     guidance_scale=args.cfg_scale
                 )
 
+            input_ids = tokenizer(format_prompt, return_tensors="pt").input_ids.to(args.device)
+            uncond_input_ids = tokenizer(uncond_prompt, return_tensors="pt").input_ids.to(args.device)
             input_dict = {
-                "prompt_token_ids": input_ids.squeeze(0), 
+                "prompt_token_ids": input_ids.squeeze(0),
                 "negative_prompt_token_ids": uncond_input_ids.squeeze(0)
             }
             t1 = time.time()
@@ -93,64 +142,93 @@ def generate(model, vq_model, tokenizer, prompts, save_dir, args):
             sampling_time = time.time() - t1
             llm_time += sampling_time
 
-            output_id_tensor = torch.tensor(outs[0].outputs[0].token_ids, dtype=input_ids.dtype, device=input_ids.device)
-            index_sample = output_id_tensor.clone()    
-        
-        # VQGAN decoding
+            output_id_tensor = torch.tensor(
+                outs[0].outputs[0].token_ids,
+                dtype=input_ids.dtype,
+                device=input_ids.device
+            )
+            index_sample = output_id_tensor.clone()
+
+        # ====== VQGAN decoding ======
         index_sample = index_sample - len(tokenizer)
-        index_sample = torch.clamp(index_sample, min=0, max=codebook_size-1)
+        print(index_sample)
+        index_sample = torch.clamp(index_sample, min=0, max=codebook_size - 1)
         index_sample = index_sample.reshape(-1, latent_size, latent_size).unsqueeze(1)
 
+
+        vq_model.to(device)
         t2 = time.time()
         with torch.inference_mode():
             samples = vq_model.decode(index_sample)
-        
         vq_time += (time.time() - t2)
-        
+
         samples = samples.squeeze(2)
-        save_image(samples, os.path.join(save_dir, f"{prompt[:50]}.png"), normalize=True, value_range=(-1, 1))
-    
+        save_image(samples, os.path.join(save_dir, f"{prompt[:50]}.png"),
+                   normalize=True, value_range=(-1, 1))
+
     print(f"Averaged LLM time: {llm_time / len(prompts)}, averaged VQ time: {vq_time / len(prompts)}")
-    return
 
 
 def main(args):
-    # Model
     disable_torch_init()
 
-    # seed everything
+    # ====== 固定随机种子 ======
     seed = args.seed
-    random.seed(seed)              # Set Python random seed
-    np.random.seed(seed)           # Set NumPy random seed
-    torch.manual_seed(seed)        # Set PyTorch CPU seed
-    torch.cuda.manual_seed(seed)   # Set PyTorch CUDA seed
-    torch.cuda.manual_seed_all(seed)  # For multi-GPU inference
-    torch.backends.cudnn.deterministic = True  # Ensure deterministic behavior
-    torch.backends.cudnn.benchmark = False  # Avoid non-deterministic optimizations
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
+    # ====== 加载 VQ 模型 ======
     tokenizer_config = TokenizerConfigs["DV"].value
     tokenizer_config.update(dict(spatial_compression=16, temporal_compression=8))
-    vq_model = CosmosTokenizer(checkpoint_enc=f"{args.vq_model_ckpt}/encoder.jit", checkpoint_dec=f"{args.vq_model_ckpt}/decoder.jit", tokenizer_config=tokenizer_config)
-
+    vq_model = CosmosTokenizer(
+        checkpoint_enc=f"{args.vq_model_ckpt}/encoder.jit",
+        checkpoint_dec=f"{args.vq_model_ckpt}/decoder.jit",
+        tokenizer_config=tokenizer_config
+    )
     vq_model.eval()
     vq_model.requires_grad_(False)
 
+
+    # ====== 加载 LLM 模型 ======
     model_path = os.path.expanduser(args.model_path)
     if not args.vllm_serving:
-        tokenizer, model, _, _  = load_pretrained_model(model_path, attn_implementation="sdpa", device_map=args.device)
+        tokenizer, model, _, _ = load_pretrained_model(
+            model_path, attn_implementation="sdpa", device_map=args.device
+        )
     else:
         assert IS_VLLM_AVAILABLE, "VLLM is not installed."
         tokenizer, model = vllm_t2i(model_path=model_path)
 
+    vision_token_start = tokenizer.convert_tokens_to_ids("<|soi|>") + 1
+    print("vision_token_start:", vision_token_start)
+    token_id = 642
+    token = tokenizer.convert_ids_to_tokens(token_id)
+    print(f"Token ID {token_id} -> Token: {token}")
+    print("pad_token_id:", tokenizer.pad_token_id)
+    print("pad_token:", tokenizer.pad_token)
     os.makedirs(args.save_dir, exist_ok=True)
+    model.to(torch.bfloat16)
+    print(next(model.parameters()).dtype)
+
+    # ====== 开始生成 ======
     generate(model, vq_model, tokenizer, args.prompts, args.save_dir, args)
-    
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-path", type=str, default="./checkpoints/simpar_1.5B_rl")
+    parser.add_argument("--model-path", type=str, default="./checkpoints/simpar_0.5B_rl")
     parser.add_argument("--vq-model-ckpt", type=str, default="./checkpoints/Cosmos-1.0-Tokenizer-DV8x16x16")
-    parser.add_argument("--prompts", nargs="+", default=["Inside a warm room with a large window showcasing a picturesque winter landscape, three gleaming ruby red necklaces are elegantly laid out on the plush surface of a deep purple velvet jewelry box. The gentle glow from the overhead light accentuates the rich color and intricate design of the necklaces. Just beyond the glass pane, snowflakes can be seen gently falling to coat the ground outside in a blanket of white."])
+    parser.add_argument("--prompts", nargs="+", default=[
+        "Inside a warm room with a large window showcasing a picturesque winter landscape, "
+        "three gleaming ruby red necklaces are elegantly laid out on the plush surface of a deep purple velvet jewelry box. "
+        "The gentle glow from the overhead light accentuates the rich color and intricate design of the necklaces. "
+        "Just beyond the glass pane, snowflakes can be seen gently falling to coat the ground outside in a blanket of white."
+    ])
     parser.add_argument("--save_dir", type=str, default="./visualize")
     parser.add_argument("--sjd_sampling", action="store_true", default=False)
     parser.add_argument("--vllm_serving", action="store_true")
@@ -158,8 +236,11 @@ if __name__ == "__main__":
     parser.add_argument("--top_p", type=float, default=1.0)
     parser.add_argument("--top_k", type=int, default=64000)
     parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--cfg-scale", type=float, default=6.0)
+    parser.add_argument("--cfg-scale", type=float, default=1.0)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--if_reuse_sjd", action="store_true", default=False)
     args = parser.parse_args()
     main(args)
+
+#python3 generate.py --prompts "a cat" --sjd_sampling

@@ -95,6 +95,11 @@ def evaluate(model, vq_model, tokenizer, dataloader, save_dir, args):
         sampling_time = time.time() - t1
         llm_time += sampling_time
         index_sample = output_ids[:, input_ids.shape[1]: input_ids.shape[1] + max_new_tokens].clone() 
+
+        log_file = os.path.join(args.save_dir, f"times_and_steps_chunk{args.chunk_idx}.txt")
+        os.makedirs(args.save_dir, exist_ok=True)
+        with open(log_file, "a") as f:
+            f.write(f"LLM time: {llm_time:.4f} sec\n")
         
         # VQGAN decoding
         index_sample = index_sample - len(tokenizer)
