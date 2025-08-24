@@ -242,24 +242,82 @@ class SJD2Scheduler:
         accepted_num = prefix_accepted_len + 1
         return accepted_num, rej_next_tokens
 
-    def get_next_inputs(self, window_len, pred_next_tokens, pred_next_probs, attn_mask, input_len, 
-                        xt=None, normed_timesteps=None, accepted_num=1):
-        B, _ = pred_next_tokens.shape
+    def get_next_inputs(
+        self, window_len, pred_next_tokens, pred_next_probs, attn_mask, input_len,cur_kv_len,
+        xt=None, normed_timesteps=None,
+        accepted_num=1,
+    ):
+        """
+        构建下一个输入窗口，支持多 token 接收，输出 float 加性注意力掩码（0/-inf）。
+
+        参数:
+            pred_next_tokens: (B, L)
+            pred_next_probs:  (B, L, V)
+            attn_mask: (B, L) 或 (B, 1, Q, L)
+        """
+        import torch
+
+        B, L = pred_next_tokens.shape[:2]
         W = window_len
 
         next_input_tokens = self._init_rand_tokens((B, W), self.vocab_tensors)
         next_input_probs = self._init_onehot_prob(next_input_tokens, self.vocab_tensors)
         new_init_token_num = accepted_num
 
-        attn_mask = None
+        def get_new_attn_mask():
+            nonlocal attn_mask  # 若定义在函数内，请加上
+            #print("attn_mask:",attn_mask.shape)
+
+            if attn_mask.ndim == 2:
+                # 原始 [B, L]，转换为 [B, 1, W, L]
+                attn_mask = (attn_mask == 1).unsqueeze(1).unsqueeze(2)  # [B, 1, 1, L]
+                attn_mask = attn_mask.repeat(1, 1, W, 1)  # Q=W
+
+            B, _, Q, K = attn_mask.shape
+            #print("B:",B)
+            print("Q:",Q)
+            #print("K:",K)
+            Q=W
+            print(W)
+            new_kv_len = cur_kv_len + W
+            #print("new_kv_len:",new_kv_len)
+            max_kv_len = new_kv_len
+
+            # step 1: 构造 causal 掩码 (accepted_num, new_kv_len)
+            bottom_new_mask = (
+                torch.arange(0, new_kv_len, device=attn_mask.device).reshape(1, -1)
+                < torch.arange(cur_kv_len, cur_kv_len + accepted_num, device=attn_mask.device).reshape(-1, 1)
+            )  # shape: (accepted_num, new_kv_len)
+
+            # step 2: 展平为标准 4D mask，并复制旧掩码
+            bottom_new_mask = bottom_new_mask.reshape(1, 1, accepted_num, new_kv_len).repeat(B, 1, 1, 1)
+            bottom_new_mask[:, :, :, :cur_kv_len] = attn_mask[:, :, -1:, :cur_kv_len].repeat(1, 1, accepted_num, 1)
+
+            # step 3: 拼接旧 mask 和新 mask
+            print("Q:",Q)
+
+            new_attn_mask = attn_mask.new_zeros((B, 1, Q, max_kv_len))  # keep Q unchanged
+            if attn_mask.shape[2] > W:
+                attn_mask = attn_mask[:, :, -W:, :]  # 保留最后 W 个 query
+            print("attn_mask:",attn_mask.shape)
+            print("new_attn_mask:",new_attn_mask.shape)
+            new_attn_mask[:, :, :-accepted_num, :cur_kv_len] = attn_mask[:, :, accepted_num:, :cur_kv_len]
+            new_attn_mask[:, :, -accepted_num:, :new_kv_len] = bottom_new_mask
+
+            # step 4: 转换为 float 加性掩码（0 = 可见，-inf = mask）
+            new_attn_mask = new_attn_mask.bool()
+            new_attn_mask = (~new_attn_mask).to(dtype=torch.float32) * torch.finfo(torch.float32).min
+
+            return new_attn_mask
+
+        if attn_mask is not None:
+            attn_mask = get_new_attn_mask()
 
         def _make_standard_inputs(next_in, cur_out):
             if cur_out.shape[1] > W:
                 cur_out = cur_out[:, :W]
-            #print(next_in.shape,cur_out.shape)
             kept_len = cur_out.shape[1] - accepted_num + 1
             next_in[:, :kept_len].copy_(cur_out[:, accepted_num - 1:])
-
 
         _make_standard_inputs(next_input_tokens, pred_next_tokens)
         _make_standard_inputs(next_input_probs, pred_next_probs)
@@ -282,7 +340,13 @@ class SJD2Scheduler:
             'normed_timesteps': next_normed_timesteps,
             'new_init_token_num': new_init_token_num,
         }
-
+    def print_kv_cache(self,past_key_values):
+        print(">>> KV cache lengths per layer:")
+        for i, (k, v) in enumerate(past_key_values):
+            print(f"  Layer {i}: key.shape = {k.shape}, seq_len = {k.shape[-2]}")
+            if i==0:
+                break
+    
     def generate_single_img(self, model, cur_inputs_embeds_img, cur_attention_mask_img, bs,
                             image_token_num_per_image=576, cfg_weight=1, temperature=1, device='cuda'):
         nfe = 0
@@ -296,22 +360,32 @@ class SJD2Scheduler:
         next_prob = None
         xt = torch.randn((bs, 1, cur_inputs_embeds_img.shape[-1]), device=device) if self.is_sjd2 else None
 
-        for k in (range(image_token_num_per_image)):
+        text_embeds = cur_inputs_embeds_img
+
+        for k in tqdm(range(image_token_num_per_image)):
             input_ids = next_token
+            print("it",k+1)
+            #print(input_ids)
+            #print(cur_attention_mask_img)
+            #if k == 5:
+                #assert False
             input_prob = next_prob
             past_key_values = (outputs.past_key_values if k != 0 else None)
-            is_prefilling = False
+            is_prefilling = (k==0)
 
-            #print(model)
-
-            outputs = model(
-                input_ids=cur_inputs_embeds_img,
+            outputs = model.model(
+                inputs_embeds=cur_inputs_embeds_img,
                 use_cache=True,
                 past_key_values=past_key_values,
                 attention_mask=cur_attention_mask_img
             )
+            #print("outputs:",outputs)
+            hidden_states = outputs[0]
 
-            logits=outputs.logits
+            if is_prefilling:
+                logits = model.lm_head(hidden_states[:, [-1], :])
+            else:
+                logits = model.lm_head(hidden_states)
 
             logit_cond = logits[0::2, :]
             logit_uncond = logits[1::2, :]
@@ -320,9 +394,7 @@ class SJD2Scheduler:
             probs = torch.softmax(logits / temperature, dim=-1)
 
             print("probs:",probs.shape)
-
-            if k==0:
-                break
+            print()
 
             if normed_timesteps is not None:
                 dn_well_mask = (normed_timesteps < 1e-3)
@@ -348,10 +420,21 @@ class SJD2Scheduler:
                         normed_timesteps=normed_timesteps,
                     )
                     next_token[:, :-1] = rej_next_tokens
+            #print("next_token:",next_token.shape)
+            #print(input_len)
+            self.print_kv_cache(outputs.past_key_values)
 
             accepted_tokens = next_token[:, :accepted_num]
-            if accepted_num > 1:
-                outputs.past_key_values = self._del_kv_cache(outputs.past_key_values, input_len, accepted_num)
+            #if accepted_num > 1:
+                #outputs.past_key_values = self._del_kv_cache(outputs.past_key_values, input_len, accepted_num)
+            print(accepted_num)
+            print(cur_attention_mask_img.shape)
+            outputs.past_key_values = self._del_kv_cache(outputs.past_key_values, input_len, accepted_num)
+            self.print_kv_cache(outputs.past_key_values)
+            #self.print_kv_cache(outputs.past_key_values)
+            kv_cache = outputs.past_key_values  # 通常是一个 tuple，包含 (k, v) 或更多内容
+            first_layer_key = kv_cache[0][0]    # 取第一层的 key
+            cur_kv_len = first_layer_key.shape[-2]  # 取 key 的 sequence length
 
             model_outputs = {
                 'pred_next_tokens': next_token,
@@ -360,20 +443,25 @@ class SJD2Scheduler:
                 'input_len': input_len,
                 'xt': xt,
                 'normed_timesteps': normed_timesteps,
+                'cur_kv_len':cur_kv_len
             }
+            #print("accepted_num:",accepted_num)
             next_inputs = self.get_next_inputs(window_len=window_len, accepted_num=accepted_num, **model_outputs)
 
             next_token = next_inputs['next_tokens']
+            print("next_token",next_token.shape)
             next_prob = next_inputs['next_prob']
             cur_attention_mask_img = next_inputs['attn_mask']
             new_input_len = next_inputs['input_len']
             xt = next_inputs['xt']
             normed_timesteps = next_inputs['normed_timesteps']
             new_init_token_num = next_inputs['new_init_token_num']
+          
+
+            
 
             # === 改成 SimpleAR 取 embedding ===
-            #img_embeds = model.model.embed_tokens(next_token)
-            img_embeds=next_token
+            img_embeds = model.model.embed_tokens(next_token)
 
             if self.is_sjd2:
                 xt, normed_timesteps = self.denoise(
@@ -385,7 +473,12 @@ class SJD2Scheduler:
                     img_embeds, normed_timesteps, new_init_token_num, xt
                 )
 
-            cur_inputs_embeds_img = img_embeds.repeat(2, 1).to(dtype)
+            cur_inputs_embeds_img = img_embeds.repeat(2, 1, 1).to(dtype)
+
+            #print("cur_inputs_embeds_img:",cur_inputs_embeds_img.shape)
+            #print("cur_attention_mask_img:",cur_attention_mask_img.shape)
+
+            #cur_inputs_embeds_img = torch.cat([cur_inputs_embeds_img, img_embeds.repeat(2, 1, 1)], dim=1)
 
             nfe += 1
             generated_tokens[:, input_len - cond_len: new_input_len - cond_len] = accepted_tokens
@@ -393,6 +486,7 @@ class SJD2Scheduler:
                 break
 
             input_len = new_input_len
+            #print(f"Step {k}: after accepted {accepted_num}, input_len = {input_len}")
 
         return generated_tokens, nfe
 
