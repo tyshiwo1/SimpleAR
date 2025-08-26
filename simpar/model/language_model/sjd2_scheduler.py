@@ -188,8 +188,8 @@ class SJD2Scheduler:
 
         for layer_idx in range(len(pkv_list)):
             k, v = pkv_list[layer_idx]
-            k = k[..., :input_len+accepted_num-1, :]
-            v = v[..., :input_len+accepted_num-1, :]
+            k = k[..., :input_len+accepted_num - 1, :]
+            v = v[..., :input_len+accepted_num - 1, :]
             pkv_list[layer_idx] = (k, v)
 
         # 再转回 tuple
@@ -242,8 +242,83 @@ class SJD2Scheduler:
         accepted_num = prefix_accepted_len + 1
         return accepted_num, rej_next_tokens
 
+    
+    def get_new_attn_mask(self, attention_mask, input_len, query_num, accepted_num=1, phase_type = "decoding"):
+            
+        while(len(attention_mask.shape) < 4):
+            attention_mask = attention_mask.unsqueeze(1)
+        
+        # this input_len unknown how many tokens in `this` iteration
+        
+        cur_kv_len = input_len + accepted_num - 1
+        
+        if not phase_type == "prefilling":
+            
+            bottom_new_mask = (
+                torch.arange(0, cur_kv_len + query_num).reshape(1, -1) <= torch.arange(
+                    cur_kv_len, cur_kv_len + query_num
+                ).reshape(-1, 1)
+            ).to(attention_mask.device).to(attention_mask.dtype) # (accepted_num, new_kv_len)
+            bottom_new_mask = bottom_new_mask.reshape(1, 1, query_num, -1).repeat(
+                *attention_mask.shape[:2], 1, 1
+            )
+            
+            if phase_type == "prefilling2decoding":
+                # this is because we set accepted_num=1 once prefilling finished, actually, that phase should accepted_num=prefillingnum, 
+                # so add a patch here, in attention mask
+                bottom_new_mask[:, :, :, :attention_mask.shape[-1]].copy_(
+                    attention_mask[:, :, -1:, :]
+                )
+                
+            else:
+                bottom_new_mask[:, :, :, :cur_kv_len].copy_(
+                    attention_mask[:, :, accepted_num-1:accepted_num, :cur_kv_len]
+                )
+                
+            # print(f"attention_maskattention_maskattention_mask {attention_mask}")
+            # print(f"bottom_new_mask {bottom_new_mask} phase_type {phase_type}")
+            
+            attention_mask = bottom_new_mask
+
+        else: 
+            attention_mask = attention_mask.expand(*attention_mask.shape[:2], attention_mask.shape[-1], attention_mask.shape[-1])
+            tril_mask = (
+                torch.arange(0, attention_mask.shape[-1]).reshape(1, -1) <= torch.arange(
+                    0, attention_mask.shape[-2]
+                ).reshape(-1, 1)
+            ).to(device=attention_mask.device)
+            attention_mask = torch.where(
+                tril_mask, attention_mask, 0
+            )
+        
+        return attention_mask
+    
+    def get_position_ids(self, attn_mask, last_position_ids, accepted_num=None, phase_type="decoding"):
+        trunc_attn_mask = attn_mask[..., attn_mask.shape[-1]-attn_mask.shape[-2]:]
+        trunc_seq_max_len = trunc_attn_mask.sum(dim=-1).max()
+        position_ids = torch.stack(
+            [
+                torch.cat(
+                    [
+                        torch.zeros((trunc_seq_max_len - trunc_attn_mask[b].sum(dim=-1).max(),), dtype=torch.int),
+                        torch.arange(0, trunc_attn_mask[b].sum(dim=-1).max(), dtype=torch.int)
+                    ], dim=-1
+                ).reshape(1, -1).to(trunc_attn_mask.device) for b in range(trunc_attn_mask.shape[0])
+            ],
+            dim=0
+        )
+        position_ids = position_ids[..., position_ids.shape[-1]-trunc_attn_mask.shape[-2]:]
+        if not phase_type == "prefilling":
+            
+            if phase_type == "prefilling2decoding":
+                position_ids = position_ids + last_position_ids[..., -1:] + 1
+            else:
+                position_ids = position_ids + last_position_ids[..., [accepted_num-1]] + 1
+        
+        return position_ids
+    
     def get_next_inputs(self, window_len, pred_next_tokens, pred_next_probs, attn_mask, input_len, 
-                        xt=None, normed_timesteps=None, accepted_num=1):
+                        xt=None, normed_timesteps=None, accepted_num=1, phase_type="decoding"):
         B, _ = pred_next_tokens.shape
         W = window_len
 
@@ -251,13 +326,15 @@ class SJD2Scheduler:
         next_input_probs = self._init_onehot_prob(next_input_tokens, self.vocab_tensors)
         new_init_token_num = accepted_num
 
-        attn_mask = None
+        # attn_mask = None
+        if attn_mask is not None:
+            attn_mask = self.get_new_attn_mask(attn_mask, input_len, query_num=W, accepted_num=accepted_num, phase_type=phase_type)
 
         def _make_standard_inputs(next_in, cur_out):
             if cur_out.shape[1] > W:
                 cur_out = cur_out[:, :W]
             #print(next_in.shape,cur_out.shape)
-            kept_len = cur_out.shape[1] - accepted_num + 1
+            kept_len = cur_out.shape[1] - (accepted_num - 1) # As the last Accepted Token counters one position of the window 
             next_in[:, :kept_len].copy_(cur_out[:, accepted_num - 1:])
 
 
@@ -297,6 +374,11 @@ class SJD2Scheduler:
         xt = torch.randn((bs, 1, cur_inputs_embeds_img.shape[-1]), device=device) if self.is_sjd2 else None
 
         text_embeds = cur_inputs_embeds_img
+        
+        cur_attention_mask_img = self.get_new_attn_mask(
+            cur_attention_mask_img, input_len=0, query_num=input_len, accepted_num=1, phase_type="prefilling"
+        )
+        position_ids = self.get_position_ids(cur_attention_mask_img, None, accepted_num=None, phase_type="prefilling")
 
         for k in tqdm(range(image_token_num_per_image)):
             input_ids = next_token
@@ -304,11 +386,25 @@ class SJD2Scheduler:
             past_key_values = (outputs.past_key_values if k != 0 else None)
             is_prefilling = (k==0)
 
+            cur_attention_mask_img_float = torch.where(
+                cur_attention_mask_img > 0,
+                0,
+                torch.finfo(torch.float32).min # the min value
+            )
+            
+            print(f"position_ids {position_ids} cur_attention_mask_img {cur_attention_mask_img} input_len {input_len}")
+            
+            # print(f"cur_attention_mask_img_float {cur_attention_mask_img_float}")
+            # print(f"input_len {input_len} {cur_inputs_embeds_img.shape} {cur_attention_mask_img_float.shape} {(cur_attention_mask_img_float[-1] == 0).sum()}")
+            # if k > 5:
+            #     assert False
+
             outputs = model.model(
                 inputs_embeds=cur_inputs_embeds_img,
                 use_cache=True,
                 past_key_values=past_key_values,
-                attention_mask=cur_attention_mask_img
+                attention_mask=cur_attention_mask_img_float,
+                position_ids = position_ids,
             )
             hidden_states = outputs[0]
 
@@ -323,7 +419,7 @@ class SJD2Scheduler:
 
             probs = torch.softmax(logits / temperature, dim=-1)
 
-            print("probs:",probs.shape)
+            # print("probs:",probs.shape)
 
             if normed_timesteps is not None:
                 dn_well_mask = (normed_timesteps < 1e-3)
@@ -352,8 +448,8 @@ class SJD2Scheduler:
             #print("next_token:",next_token.shape)
 
             accepted_tokens = next_token[:, :accepted_num]
-            if accepted_num > 1:
-                outputs.past_key_values = self._del_kv_cache(outputs.past_key_values, input_len, accepted_num)
+            # if accepted_num > 1:
+            outputs.past_key_values = self._del_kv_cache(outputs.past_key_values, input_len, accepted_num)
 
             model_outputs = {
                 'pred_next_tokens': next_token,
@@ -363,7 +459,11 @@ class SJD2Scheduler:
                 'xt': xt,
                 'normed_timesteps': normed_timesteps,
             }
-            next_inputs = self.get_next_inputs(window_len=window_len, accepted_num=accepted_num, **model_outputs)
+            next_inputs = self.get_next_inputs(
+                window_len=window_len, accepted_num=accepted_num, 
+                phase_type = "prefilling2decoding" if is_prefilling else "decoding",
+                **model_outputs
+            )
 
             next_token = next_inputs['next_tokens']
             next_prob = next_inputs['next_prob']
@@ -372,6 +472,10 @@ class SJD2Scheduler:
             xt = next_inputs['xt']
             normed_timesteps = next_inputs['normed_timesteps']
             new_init_token_num = next_inputs['new_init_token_num']
+            position_ids = self.get_position_ids(
+                cur_attention_mask_img, position_ids, 
+                accepted_num=accepted_num, phase_type="prefilling2decoding" if is_prefilling else "decoding",
+            )
 
             # === 改成 SimpleAR 取 embedding ===
             img_embeds = model.model.embed_tokens(next_token)

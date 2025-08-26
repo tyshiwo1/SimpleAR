@@ -49,7 +49,7 @@ def generate(model, vq_model, tokenizer, prompts, save_dir, args):
                     vocab_tensors = torch.arange(215672, device=args.device)
                     scheduler = SJD2Scheduler(
                         vocab_tensors=vocab_tensors,
-                        jacobi_window_len=1,
+                        jacobi_window_len=16,
                         num_sampling_steps=20,
                         is_sjd2=False
                     )
@@ -63,7 +63,42 @@ def generate(model, vq_model, tokenizer, prompts, save_dir, args):
                     all_input_ids = tokenized.input_ids.to(args.device)          # (2, max_len)
                     attention_mask = tokenized.attention_mask.to(args.device)    # (2, max_len)
 
-                    print("input_ids:", all_input_ids, "attention_mask:", attention_mask)
+                    # assert False, f"input_ids: {all_input_ids}, attention_mask: {attention_mask}"
+                    # AssertionError: input_ids: tensor([[151665,     32,   7548,  25489,   2168,    315,    264,   8251, 151667,
+                    #         151643, 151643, 151643, 151643, 151643, 151643, 151643, 151643, 151643,
+                    #         151643, 151643, 151643, 151643, 151643, 151643, 151643, 151643, 151643,
+                    #         151643, 151643, 151643, 151643, 151643, 151643, 151643],
+                    #         [151665,   2082,   2168,    315,  40784,   1651,     11,    916,    327,
+                    #         3865,     11,   3347,   4271,     11,  90521,     11,    264,   7852,
+                    #         18037,     11,   3873,   6078,     11,   3873,  17832,     11,   3873,
+                    #         6414,     11,   3873,  48595,     11,  49871, 151667]],
+                    #     device='cuda:0'), attention_mask: tensor([[1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    #         0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    #         [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                    #         1, 1, 1, 1, 1, 1, 1, 1, 1, 1]], device='cuda:0')
+                    
+                    def right_pad_to_left_pad(input_indices, attn_mask):
+                        input_ids_list = [
+                            input_indices[b][attention_mask[b] == 1] for b in range(input_indices.shape[0])
+                        ]
+                        pad_tokens_list = [
+                            input_indices[b][attention_mask[b] == 0] for b in range(input_indices.shape[0])
+                        ]
+                        left_pad_input_ids = [
+                            torch.cat([pad_tokens_list[b], input_ids_list[b]], dim=-1) for b in range(input_indices.shape[0])
+                        ]
+                        left_pad_input_ids = torch.stack(left_pad_input_ids, dim=0)
+                        
+                        left_pad_attn_mask = torch.zeros_like(attn_mask)
+                        for b in range(attn_mask.shape[0]):
+                            left_pad_attn_mask[b, left_pad_attn_mask.shape[1]-attn_mask[b].sum():] = 1
+                        
+                        return left_pad_input_ids, left_pad_attn_mask
+
+                    all_input_ids, attention_mask = right_pad_to_left_pad(all_input_ids, attention_mask)
+                    
+                    print("all_input_ids:", all_input_ids)
+                    print("attention_mask:", attention_mask)
 
                     # ==== 转 embedding ====
                     input_embeds = model.model.embed_tokens(all_input_ids)
@@ -243,4 +278,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     main(args)
 
-#python3 generate.py --prompts "a cat" --sjd_sampling
+#python3 generate.py --model-path Daniel0724/SimpleAR-0.5B-RL --prompts "a cat" --sjd_sampling
