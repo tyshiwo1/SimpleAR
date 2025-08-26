@@ -177,7 +177,7 @@ class SJD2Scheduler:
         self.alphas_lambda = lambda t: 1 - t
         self.sigmas_lambda = lambda t: t
         self.is_sjd2 = is_sjd2
-        self.reuse_sjd = True
+        self.reuse_sjd = False
 
     def reset(self):
         pass
@@ -392,7 +392,7 @@ class SJD2Scheduler:
                 torch.finfo(torch.float32).min # the min value
             )
             
-            print(f"position_ids {position_ids} cur_attention_mask_img {cur_attention_mask_img} input_len {input_len}")
+            print(f"position_ids {position_ids} cur_attention_mask_img {cur_attention_mask_img} cur_attention_mask_imgshape {cur_attention_mask_img.shape} input_len {input_len - cond_len}")
             
             # print(f"cur_attention_mask_img_float {cur_attention_mask_img_float}")
             # print(f"input_len {input_len} {cur_inputs_embeds_img.shape} {cur_attention_mask_img_float.shape} {(cur_attention_mask_img_float[-1] == 0).sum()}")
