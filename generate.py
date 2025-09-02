@@ -49,19 +49,20 @@ def generate(model, vq_model, tokenizer, prompts, save_dir, args):
                     vocab_tensors = torch.arange(215672, device=args.device)
                     scheduler = SJD2Scheduler(
                         vocab_tensors=vocab_tensors,
-                        jacobi_window_len=16,
+                        jacobi_window_len=64,
                         num_sampling_steps=20,
-                        is_sjd2=False
+                        is_sjd2=False,
+                        reuse_sjd = True,
                     )
 
-                    # ==== 用 tokenizer 自动 padding 生成 cond/uncond 输入 ====
-                    tokenized = tokenizer(
-                        [format_prompt, uncond_prompt],
-                        return_tensors="pt",
-                        padding=True
-                    )
-                    all_input_ids = tokenized.input_ids.to(args.device)          # (2, max_len)
-                    attention_mask = tokenized.attention_mask.to(args.device)    # (2, max_len)
+                    # # ==== 用 tokenizer 自动 padding 生成 cond/uncond 输入 ====
+                    # tokenized = tokenizer(
+                    #     [format_prompt, uncond_prompt],
+                    #     return_tensors="pt",
+                    #     padding=True
+                    # )
+                    # all_input_ids = tokenized.input_ids.to(args.device)          # (2, max_len)
+                    # attention_mask = tokenized.attention_mask.to(args.device)    # (2, max_len)
 
                     # assert False, f"input_ids: {all_input_ids}, attention_mask: {attention_mask}"
                     # AssertionError: input_ids: tensor([[151665,     32,   7548,  25489,   2168,    315,    264,   8251, 151667,
@@ -95,7 +96,22 @@ def generate(model, vq_model, tokenizer, prompts, save_dir, args):
                         
                         return left_pad_input_ids, left_pad_attn_mask
 
-                    all_input_ids, attention_mask = right_pad_to_left_pad(all_input_ids, attention_mask)
+                    # all_input_ids, attention_mask = right_pad_to_left_pad(all_input_ids, attention_mask)
+                    
+                    input_ids = tokenizer(format_prompt, return_tensors="pt").input_ids.to(args.device)
+                    uncond_input_ids = tokenizer(uncond_prompt, return_tensors="pt").input_ids.to(args.device)
+                    attention_mask = torch.ones(
+                        (input_ids.shape[0] + uncond_input_ids.shape[0], max(input_ids.shape[1], uncond_input_ids.shape[1])), 
+                        dtype=torch.long, device=input_ids.device
+                    )
+                    attention_mask[:input_ids.shape[0], :attention_mask.shape[1] - input_ids.shape[1]] = 0
+                    attention_mask[input_ids.shape[0]:, :attention_mask.shape[1] - uncond_input_ids.shape[1]] = 0
+                    all_input_ids = torch.zeros(
+                        (input_ids.shape[0] + uncond_input_ids.shape[0], attention_mask.shape[1]), 
+                        dtype=torch.long, device=input_ids.device
+                    )
+                    all_input_ids[:input_ids.shape[0], attention_mask.shape[1] - input_ids.shape[1]:] = input_ids
+                    all_input_ids[input_ids.shape[0]:, attention_mask.shape[1] - uncond_input_ids.shape[1]:] = uncond_input_ids
                     
                     print("all_input_ids:", all_input_ids)
                     print("attention_mask:", attention_mask)
@@ -278,4 +294,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     main(args)
 
-#python3 generate.py --model-path Daniel0724/SimpleAR-0.5B-RL --prompts "a cat" --sjd_sampling
+# python3 generate.py --model-path Daniel0724/SimpleAR-0.5B-RL --prompts "a cat" --sjd_sampling --model-path Daniel0724/SimpleAR-0.5B-SFT --seed 42 --cfg-scale 3.0

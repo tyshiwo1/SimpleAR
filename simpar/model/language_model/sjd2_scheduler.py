@@ -170,14 +170,14 @@ def get_acc_criterion_mask(
     }
 
 class SJD2Scheduler:
-    def __init__(self, vocab_tensors, jacobi_window_len=1, num_sampling_steps=20, is_sjd2=True):
+    def __init__(self, vocab_tensors, jacobi_window_len=1, num_sampling_steps=20, is_sjd2=True, reuse_sjd=False):
         self.jacobi_window_len = jacobi_window_len
         self.vocab_tensors = vocab_tensors
         self.num_sampling_steps = num_sampling_steps
         self.alphas_lambda = lambda t: 1 - t
         self.sigmas_lambda = lambda t: t
         self.is_sjd2 = is_sjd2
-        self.reuse_sjd = False
+        self.reuse_sjd = reuse_sjd
 
     def reset(self):
         pass
@@ -188,12 +188,13 @@ class SJD2Scheduler:
 
         for layer_idx in range(len(pkv_list)):
             k, v = pkv_list[layer_idx]
-            k = k[..., :input_len+accepted_num - 1, :]
-            v = v[..., :input_len+accepted_num - 1, :]
+            k = k[..., :input_len+accepted_num , :]
+            v = v[..., :input_len+accepted_num , :]
             pkv_list[layer_idx] = (k, v)
+            kv_len = k.shape[-2]
 
         # 再转回 tuple
-        return tuple(pkv_list)
+        return tuple(pkv_list), kv_len
 
     def _init_rand_tokens(self, shape, vocab_img_tensors, device='cuda'):
         token_ids = torch.randint(0, len(vocab_img_tensors), shape, dtype=torch.int64, device=device)
@@ -243,14 +244,14 @@ class SJD2Scheduler:
         return accepted_num, rej_next_tokens
 
     
-    def get_new_attn_mask(self, attention_mask, input_len, query_num, accepted_num=1, phase_type = "decoding"):
+    def get_new_attn_mask(self, attention_mask, input_len, kv_len=0, query_num=None, accepted_num=1, phase_type = "decoding"):
             
         while(len(attention_mask.shape) < 4):
             attention_mask = attention_mask.unsqueeze(1)
         
         # this input_len unknown how many tokens in `this` iteration
         
-        cur_kv_len = input_len + accepted_num - 1
+        cur_kv_len = kv_len #input_len + accepted_num - 1
         
         if not phase_type == "prefilling":
             
@@ -317,8 +318,10 @@ class SJD2Scheduler:
         
         return position_ids
     
-    def get_next_inputs(self, window_len, pred_next_tokens, pred_next_probs, attn_mask, input_len, 
-                        xt=None, normed_timesteps=None, accepted_num=1, phase_type="decoding"):
+    def get_next_inputs(
+        self, window_len, pred_next_tokens, pred_next_probs, attn_mask, input_len, kv_len,
+        xt=None, normed_timesteps=None, accepted_num=1, phase_type="decoding"
+    ):
         B, _ = pred_next_tokens.shape
         W = window_len
 
@@ -328,7 +331,8 @@ class SJD2Scheduler:
 
         # attn_mask = None
         if attn_mask is not None:
-            attn_mask = self.get_new_attn_mask(attn_mask, input_len, query_num=W, accepted_num=accepted_num, phase_type=phase_type)
+            attn_mask = self.get_new_attn_mask(
+                attn_mask, input_len, kv_len, query_num=W, accepted_num=accepted_num, phase_type=phase_type)
 
         def _make_standard_inputs(next_in, cur_out):
             if cur_out.shape[1] > W:
@@ -449,7 +453,10 @@ class SJD2Scheduler:
 
             accepted_tokens = next_token[:, :accepted_num]
             # if accepted_num > 1:
-            outputs.past_key_values = self._del_kv_cache(outputs.past_key_values, input_len, accepted_num)
+            if is_prefilling:
+                kv_len = input_len
+            else:
+                outputs.past_key_values, kv_len = self._del_kv_cache(outputs.past_key_values, input_len, accepted_num)
 
             model_outputs = {
                 'pred_next_tokens': next_token,
@@ -458,6 +465,7 @@ class SJD2Scheduler:
                 'input_len': input_len,
                 'xt': xt,
                 'normed_timesteps': normed_timesteps,
+                'kv_len': kv_len,
             }
             next_inputs = self.get_next_inputs(
                 window_len=window_len, accepted_num=accepted_num, 
